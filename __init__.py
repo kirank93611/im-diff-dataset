@@ -6,9 +6,12 @@ Save Dataset  -> saves the PNG and its caption, sorted into keep/ and review/
 """
 
 import csv
+import hashlib
 import json
+import logging
 import os
 import re
+import urllib.request
 
 import numpy as np
 import torch
@@ -71,7 +74,7 @@ class DatasetShot(io.ComfyNode):
                              tooltip="Goes up by 1 after each run. Set the run count to the number of images."),
                 io.Int.Input("base_seed", default=1000, min=0, max=2**48,
                              tooltip="Change this to get a different take of the same shot."),
-                io.String.Input("trigger", default="kxena",
+                io.String.Input("trigger", default="mychar",
                                 tooltip="The made-up word that will call this character in your LoRA."),
                 io.String.Input("identity", multiline=True, default="",
                                 tooltip="Only what never changes: age, hair, eyes, skin, jewellery."),
@@ -127,7 +130,34 @@ class DatasetShot(io.ComfyNode):
 FACE_DIR = os.path.join(folder_paths.models_dir, "face_match")
 DETECTOR = "face_detection_yunet_2023mar.onnx"
 RECOGNISER = "face_recognition_sface_2021dec.onnx"
+OPENCV_ZOO = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
+# Where each file comes from, and the fingerprint it must have.
+SOURCES = {
+    DETECTOR: ("face_detection_yunet/", "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
+    RECOGNISER: ("face_recognition_sface/", "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"),
+}
 _face_models = {}
+
+
+def fetch_face_model(name):
+    """Returns the path of a face model, downloading it the first time (39 MB in total)."""
+    path = os.path.join(FACE_DIR, name)
+    if os.path.isfile(path):
+        return path
+    folder, fingerprint = SOURCES[name]
+    logging.info(f"[im-diff] Downloading {name}")
+    try:
+        with urllib.request.urlopen(OPENCV_ZOO + folder + name, timeout=120) as reply:
+            data = reply.read()
+    except OSError as e:
+        raise RuntimeError(f"Could not download {name} ({e})..") from e
+    if hashlib.sha256(data).hexdigest() != fingerprint:
+        raise RuntimeError(f"{name} did not download correctly..")
+    os.makedirs(FACE_DIR, exist_ok=True)
+    with open(path + ".part", "wb") as f:
+        f.write(data)
+    os.replace(path + ".part", path)
+    return path
 
 
 def get_face_models():
@@ -136,10 +166,7 @@ def get_face_models():
             import cv2
         except ImportError as e:
             raise RuntimeError("Face Match needs OpenCV: pip install opencv-python-headless") from e
-        paths = [os.path.join(FACE_DIR, f) for f in (DETECTOR, RECOGNISER)]
-        for p in paths:
-            if not os.path.isfile(p):
-                raise RuntimeError(f"Face Match model missing: {p}. See README.md, step 2.")
+        paths = [fetch_face_model(f) for f in (DETECTOR, RECOGNISER)]
         _face_models["detector"] = cv2.FaceDetectorYN.create(paths[0], "", (320, 320), 0.6)
         _face_models["recogniser"] = cv2.FaceRecognizerSF.create(paths[1], "")
     return _face_models["detector"], _face_models["recogniser"]
@@ -203,7 +230,7 @@ class SaveDataset(io.ComfyNode):
                 io.String.Input("caption", force_input=True),
                 io.String.Input("name", force_input=True),
                 io.Float.Input("score", optional=True, force_input=True),
-                io.String.Input("folder", default="kxena_dataset"),
+                io.String.Input("folder", default="dataset"),
                 io.Float.Input("min_score", default=0.5, min=-1.0, max=1.0, step=0.01,
                                tooltip="Below this goes to review. Set it after looking at your first 10 images."),
             ],
