@@ -1,0 +1,335 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "kxena_sheet_01_front_full.png"
+  },
+  "_meta": {
+   "title": "1. Character photo (full body, front)"
+  }
+ },
+ "2": {
+  "class_type": "ImageCropV2",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "crop_region": {
+    "x": 570,
+    "y": 300,
+    "width": 640,
+    "height": 800
+   }
+  },
+  "_meta": {
+   "title": "2. Crop the face"
+  }
+ },
+ "3": {
+  "class_type": "ImageScale",
+  "inputs": {
+   "image": [
+    "2",
+    0
+   ],
+   "upscale_method": "lanczos",
+   "width": 896,
+   "height": 1120,
+   "crop": "center"
+  },
+  "_meta": {
+   "title": "Enlarge the face crop"
+  }
+ },
+ "4": {
+  "class_type": "PreviewImage",
+  "inputs": {
+   "images": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "CHECK: whole head and hair, sharp"
+  }
+ },
+ "5": {
+  "class_type": "ImageScaleToTotalPixels",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "upscale_method": "lanczos",
+   "megapixels": 1.0,
+   "resolution_steps": 16
+  },
+  "_meta": {
+   "title": "Shrink the full-body photo"
+  }
+ },
+ "6": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "krea2_turbo_fp8_scaled.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "Krea 2 Turbo"
+  }
+ },
+ "7": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+   "type": "krea2",
+   "device": "default"
+  },
+  "_meta": {
+   "title": "Text encoder"
+  }
+ },
+ "8": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "qwen_image_vae.safetensors"
+  },
+  "_meta": {
+   "title": "VAE"
+  }
+ },
+ "9": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "model": [
+    "6",
+    0
+   ],
+   "lora_name": "krea2_identity_edit_v1_2.safetensors",
+   "strength_model": 1.0
+  },
+  "_meta": {
+   "title": "Identity Edit LoRA"
+  }
+ },
+ "10": {
+  "class_type": "ImDiff_DatasetShot",
+  "inputs": {
+   "face_ref": [
+    "3",
+    0
+   ],
+   "body_ref": [
+    "5",
+    0
+   ],
+   "shot_list": "shots.csv",
+   "shot_number": 1,
+   "base_seed": 1000,
+   "trigger": "kxena",
+   "identity": "a 25-year-old woman with long, slightly wavy honey-brown hair with lighter sun-kissed ends, parted in the middle, blue-grey eyes, natural straight brows, a straight nose, a soft oval face, light skin with a warm golden undertone and faint freckles across her nose, small gold huggie hoop earrings and a thin gold chain necklace"
+  },
+  "_meta": {
+   "title": "3. Dataset Shot"
+  }
+ },
+ "11": {
+  "class_type": "VAEEncode",
+  "inputs": {
+   "pixels": [
+    "10",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Encode reference"
+  }
+ },
+ "12": {
+  "class_type": "EmptySD3LatentImage",
+  "inputs": {
+   "width": [
+    "10",
+    3
+   ],
+   "height": [
+    "10",
+    4
+   ],
+   "batch_size": 1
+  },
+  "_meta": {
+   "title": "Blank canvas"
+  }
+ },
+ "13": {
+  "class_type": "Krea2EditModelPatch",
+  "inputs": {
+   "model": [
+    "9",
+    0
+   ],
+   "source_latent": [
+    "11",
+    0
+   ],
+   "ref_boost": 4.0,
+   "ref_boost_a": 1.0,
+   "fit_mode": "fit",
+   "vae": [
+    "8",
+    0
+   ],
+   "source_image": [
+    "10",
+    0
+   ],
+   "target_latent": [
+    "12",
+    0
+   ],
+   "ref_position": "aligned (trained)",
+   "ref_position_a": "aligned (trained)"
+  },
+  "_meta": {
+   "title": "Hold the identity (ref_boost)"
+  }
+ },
+ "14": {
+  "class_type": "Krea2EditGroundedEncode",
+  "inputs": {
+   "clip": [
+    "7",
+    0
+   ],
+   "prompt": [
+    "10",
+    1
+   ],
+   "image": [
+    "10",
+    0
+   ],
+   "grounding_px": 768,
+   "system_prompt": ""
+  },
+  "_meta": {
+   "title": "Prompt + reference"
+  }
+ },
+ "15": {
+  "class_type": "Krea2EditGroundedEncode",
+  "inputs": {
+   "clip": [
+    "7",
+    0
+   ],
+   "prompt": "",
+   "image": [
+    "10",
+    0
+   ],
+   "grounding_px": 768,
+   "system_prompt": ""
+  },
+  "_meta": {
+   "title": "Negative (leave empty)"
+  }
+ },
+ "16": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "13",
+    0
+   ],
+   "positive": [
+    "14",
+    0
+   ],
+   "negative": [
+    "15",
+    0
+   ],
+   "latent_image": [
+    "12",
+    0
+   ],
+   "seed": [
+    "10",
+    5
+   ],
+   "steps": 10,
+   "cfg": 1.0,
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "denoise": 1.0
+  },
+  "_meta": {
+   "title": "Generate"
+  }
+ },
+ "17": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "16",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Decode"
+  }
+ },
+ "18": {
+  "class_type": "ImDiff_FaceMatch",
+  "inputs": {
+   "image": [
+    "17",
+    0
+   ],
+   "face_ref": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "4. Face Match"
+  }
+ },
+ "19": {
+  "class_type": "ImDiff_SaveDataset",
+  "inputs": {
+   "image": [
+    "18",
+    0
+   ],
+   "caption": [
+    "10",
+    2
+   ],
+   "name": [
+    "10",
+    6
+   ],
+   "score": [
+    "18",
+    1
+   ],
+   "folder": "kxena_dataset",
+   "min_score": 0.5
+  },
+  "_meta": {
+   "title": "5. Save Dataset"
+  }
+ }
+}
