@@ -43,27 +43,80 @@ def safe_name(text, fallback):
     return re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_") or fallback
 
 
-def load_shots(file_name):
-    path = os.path.join(HERE, os.path.basename(file_name))
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
-    for line, row in enumerate(rows, start=2):
+# Short angle names for your own lists. The long texts are the ones that worked in tests.
+ANGLES = {
+    "front": "front view",
+    "three-quarter left": "three-quarter view turned to the left",
+    "three-quarter right": "three-quarter view turned to the right",
+    "back": "seen from behind with her back to the camera",
+}
+for _side in ("left", "right"):
+    ANGLES[f"{_side} side"] = (f"side view with her whole body and head turned 90 degrees to the {_side} "
+                               f"and her nose pointing to the {_side} edge of the picture")
+
+
+def auto_boost(angle, expression):
+    """How tightly to hold the photo. Smiles and turned heads need a looser hold, or they do not happen."""
+    if re.search(r"side view|side profile|behind", angle, re.IGNORECASE):
+        return 1.5
+    if re.search(r"closed-lip", expression, re.IGNORECASE):
+        return 1.8
+    if re.search(r"smil|laugh|grin|teeth", expression, re.IGNORECASE):
+        return 2.0
+    return 2.5
+
+
+def read_rows(text):
+    """Reads a list pasted from a chat tool: columns split by | or tabs or commas, with or without a header."""
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("```") and not re.fullmatch(r"[\s|:-]+", line)]
+    if any("|" in line for line in lines):
+        rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines]
+    else:
+        split = "\t" if any("\t" in line for line in lines) else ","
+        rows = [[cell.strip() for cell in row] for row in csv.reader(lines, delimiter=split, skipinitialspace=True)]
+    header = COLUMNS + ["ref_boost"]
+    if rows and "framing" in [cell.lower() for cell in rows[0]]:
+        header = [cell.lower() for cell in rows.pop(0)]
+    out = []
+    for row in rows:
+        if header[0] == "framing" and len(row) > 1 and row[0].lower() not in FRAMING and row[1].lower() in FRAMING:
+            row = row[1:]  # the tool numbered the rows
+        out.append(dict(zip(header, row)) | ({None: row[len(header):]} if len(row) > len(header) else {}))
+    return out
+
+
+def load_shots(file_name, my_shots=""):
+    if my_shots.strip():
+        source, first, rows = "my_shots", 1, read_rows(my_shots)
+        if not rows:
+            raise ValueError("my_shots has no shots in it.")
+    else:
+        source, first = file_name, 2
+        with open(os.path.join(HERE, os.path.basename(file_name)), newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+    shots = []
+    for line, row in enumerate(rows, start=first):
+        where = f"{source}, {'shot' if source == 'my_shots' else 'line'} {line}"
         missing = [c for c in COLUMNS if not (row.get(c) or "").strip()]
         if missing:
-            raise ValueError(f"{file_name}, line {line}: nothing in {', '.join(missing)}. "
-                             "A cell that contains a comma needs double quotes around it.")
+            raise ValueError(f"{where}: nothing in {', '.join(missing)}. Each shot needs: {' | '.join(COLUMNS)}.")
         if None in row:
-            raise ValueError(f"{file_name}, line {line}: too many columns. "
-                             "A cell that contains a comma needs double quotes around it.")
-        if row["framing"].strip() not in FRAMING:
-            raise ValueError(f"{file_name}, line {line}: framing must be close, half or full.")
-    shots = []
-    for line, row in enumerate(rows, start=2):
+            raise ValueError(f"{where}: too many columns. Split the columns with | , "
+                             "or put double quotes around a cell that contains a comma.")
         shot = {c: row[c].strip() for c in COLUMNS}
+        shot["framing"] = shot["framing"].lower()
+        if shot["framing"] not in FRAMING:
+            raise ValueError(f"{where}: framing must be close, half or full.")
+        shot["angle"] = ANGLES.get(shot["angle"].lower(), shot["angle"])
+        if shot["framing"] == "close":
+            shot["angle"] = re.sub(r"^side view with her whole body and head turned 90 degrees (.*)$",
+                                   r"strict side profile turned 90 degrees \1 and only one eye visible", shot["angle"])
         try:
-            shot["ref_boost"] = float((row.get("ref_boost") or "").strip() or 2.5)
+            shot["ref_boost"] = float((row.get("ref_boost") or "").strip()
+                                      or auto_boost(shot["angle"], shot["expression"]))
         except ValueError:
-            raise ValueError(f"{file_name}, line {line}: ref_boost must be a number.") from None
+            raise ValueError(f"{where}: ref_boost must be a number.") from None
         shots.append(shot)
     return shots
 
@@ -90,8 +143,11 @@ class DatasetShot(io.ComfyNode):
                 io.String.Input("trigger", default="mychar",
                                 tooltip="The made-up word that will call this character in your LoRA."),
                 io.String.Input("identity", multiline=True, default="",
-                                tooltip="Her figure in a few words, for shots in new places. Do not describe her "
-                                        "face or hair: the photo does that better."),
+                                tooltip="Her figure in a few words, plus freckles or moles if she has them. "
+                                        "Do not describe her face or hair: the photo does that better."),
+                io.String.Input("my_shots", multiline=True, default="", optional=True,
+                                tooltip="Paste your own list here, one shot per line. It replaces shot_list. Columns: "
+                                        + " | ".join(COLUMNS)),
             ],
             outputs=[
                 io.Image.Output("reference", display_name="reference"),
@@ -114,27 +170,32 @@ class DatasetShot(io.ComfyNode):
 
     @classmethod
     def execute(cls, face_ref, shot_list, shot_number, base_seed, trigger, identity,
-                body_ref=None) -> io.NodeOutput:
-        shots = load_shots(shot_list)
+                body_ref=None, my_shots="") -> io.NodeOutput:
+        shots = load_shots(shot_list, my_shots)
         if shot_number > len(shots):
-            raise ValueError(f"{shot_list} has {len(shots)} shots, so shot {shot_number} does not exist. "
+            raise ValueError(f"The list has {len(shots)} shots, so shot {shot_number} does not exist. "
                              "Set shot_number back to 1, or add rows.")
         s = shots[shot_number - 1]
         long_text, short_text, width, height = FRAMING[s["framing"]]
         same = s["place"].lower() == "same"  # keep the photo's own backdrop and light
-        figure = f" She has {identity.strip().rstrip('.')}." if identity.strip() else ""
+        # Freckles and moles are only named when they are in the identity text, so other characters do not get them.
+        parts = [part.strip() for part in identity.strip().rstrip(".").split(",") if part.strip()]
+        marks = ", ".join(part for part in parts if re.search(r"freckle|mole", part, re.IGNORECASE))
+        figure = ", ".join(part for part in parts if not re.search(r"freckle|mole", part, re.IGNORECASE))
+        figure = f" She has {figure}." if figure else ""
+        marks = f", {marks}" if marks else ""
 
         if same:
             # Never name a colour or a kind of light here: "warm" or "cool" tints the whole image.
             prompt = (
-                "Keep this exact woman, unchanged. Her face, soft natural skin, tiny flat freckles and small moles, "
+                f"Keep this exact woman, unchanged. Her face, soft natural skin{marks}, "
                 "hair, the light, the shadows, the backdrop and all colours "
                 f"stay exactly as in the photo. She now wears {s['outfit']}. Only her pose and expression change: "
                 f"{long_text}, {s['angle']}, {s['expression']}, {s['pose']}."
             )
         else:
             prompt = (
-                "Keep this exact woman, unchanged: her face, hair colour, skin tone, freckles and small moles stay "
+                f"Keep this exact woman, unchanged: her face, hair colour, skin tone{marks} stay "
                 f"exactly as in the photo.{figure} A new photo, {s['place']}, {s['light']}. "
                 f"{long_text}. {s['angle']}, {s['expression']}, {s['pose']}. She wears {s['outfit']}. "
                 "She is completely alone: the place is empty, with no other people anywhere in the background. "
@@ -229,6 +290,17 @@ def face_vector(image):
     return recogniser.feature(recogniser.alignCrop(bgr, face)).copy()
 
 
+def head_box(image, face, space, width, height):
+    """The part of the picture around a face: left, top, width, height in whole pixels."""
+    full_h, full_w = image.shape[1:3]
+    x, y, w, h = (float(v) for v in face[:4])
+    crop_h = min(max(h, w) * space, full_h, full_w * height / width)
+    crop_w = crop_h * width / height
+    left = min(max(x + w / 2 - crop_w / 2, 0), full_w - crop_w)
+    top = min(max(y + h * 0.55 - crop_h / 2, 0), full_h - crop_h)
+    return tuple(int(round(v)) for v in (left, top, crop_w, crop_h))
+
+
 class FaceCrop(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -236,7 +308,8 @@ class FaceCrop(io.ComfyNode):
             node_id="ImDiff_FaceCrop",
             display_name="Face Crop",
             category="im-diff/dataset",
-            description="Finds the largest face and crops the whole head, hair and shoulders. No numbers to type.",
+            description="Finds the largest face in any photo and crops the whole head, hair and shoulders. "
+                        "The crop follows the size and place of the face. Width and height are only the output size.",
             inputs=[
                 io.Image.Input("image"),
                 io.Float.Input("space", default=2.0, min=1.2, max=4.0, step=0.1,
@@ -252,13 +325,15 @@ class FaceCrop(io.ComfyNode):
         _, face = largest_face(image)
         if face is None:
             raise ValueError("No face found in this photo. Use a sharp photo where she faces the camera.")
-        full_h, full_w = image.shape[1:3]
-        x, y, w, h = (float(v) for v in face[:4])
-        crop_h = min(max(h, w) * space, full_h, full_w * height / width)
-        crop_w = crop_h * width / height
-        left = min(max(x + w / 2 - crop_w / 2, 0), full_w - crop_w)
-        top = min(max(y + h * 0.55 - crop_h / 2, 0), full_h - crop_h)
-        left, top, crop_w, crop_h = (int(round(v)) for v in (left, top, crop_w, crop_h))
+        h = float(face[3])
+        # A tiny face enlarged this much is a blur, and every image made from it would copy the blur.
+        if h < 90:
+            raise ValueError(f"Her face is only {h:.0f} pixels tall in this photo, so the crop would be blurry. "
+                             "Use a closer or larger photo: 200 pixels or more is good. For a far-away full-body "
+                             "photo, connect a separate close-up of her face to this box.")
+        if h < 180:
+            logging.warning(f"[im-diff] Her face is {h:.0f} pixels tall. It works, but 200 or more gives better skin.")
+        left, top, crop_w, crop_h = head_box(image, face, space, width, height)
         crop = image[:1, top:top + crop_h, left:left + crop_w, :3].movedim(-1, 1)
         crop = comfy.utils.common_upscale(crop, width, height, "lanczos", "disabled").movedim(1, -1)
         return io.NodeOutput(crop)
@@ -325,6 +400,86 @@ class PhotoFinish(io.ComfyNode):
                 picture = picture + (noise * amount)[..., None]
             out.append(torch.from_numpy(np.clip(picture, 0, 1).astype(np.float32)))
         return io.NodeOutput(torch.stack(out))
+
+
+# ---------- Face Detail ----------
+
+class FaceDetail(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ImDiff_FaceDetail",
+            display_name="Face Detail",
+            category="im-diff/dataset",
+            description="Redraws a small face at full size from the reference photo, then puts it back. "
+                        "Eyes, lips and freckles get sharper. Skips close-ups, side views and back views.",
+            inputs=[
+                io.Image.Input("image"),
+                io.Image.Input("face_ref"),
+                io.Model.Input("model", tooltip="From the last LoRA box, before Hold the identity."),
+                io.Clip.Input("clip"),
+                io.Vae.Input("vae"),
+                io.String.Input("prompt", force_input=True),
+                io.Float.Input("strength", default=0.35, min=0.0, max=0.7, step=0.05,
+                               tooltip="0 is off. 0.35 sharpens. Higher follows the reference photo more."),
+                io.Int.Input("seed", default=0, min=0, max=2**48, control_after_generate=io.ControlAfterGenerate.fixed),
+            ],
+            outputs=[io.Image.Output("image_out", display_name="image")],
+        )
+
+    @classmethod
+    def execute(cls, image, face_ref, model, clip, vae, prompt, strength, seed) -> io.NodeOutput:
+        # Seen from the side or behind, a front reference would turn her face to the camera.
+        if strength <= 0 or TURNED_AWAY.search(prompt):
+            return io.NodeOutput(image)
+        _, face = largest_face(image)
+        if face is None or face[3] < 50:
+            return io.NodeOutput(image)
+        _, _, width, height = FRAMING["close"]
+        left, top, crop_w, crop_h = head_box(image, face, 2.0, width, height)
+        if height / crop_h < 1.6:  # already drawn large enough
+            return io.NodeOutput(image)
+        area = image[:1, top:top + crop_h, left:left + crop_w, :3]
+        large = comfy.utils.common_upscale(area.movedim(-1, 1), width, height, "lanczos", "disabled").movedim(1, -1)
+        for framing in ("full", "half"):
+            prompt = prompt.replace(FRAMING[framing][0], FRAMING["close"][0])
+        new = cls.redraw(large, face_ref, model, clip, vae, prompt, strength, seed)
+        return io.NodeOutput(cls.put_back(image, new, face, left, top, crop_w, crop_h))
+
+    @staticmethod
+    def redraw(large, face_ref, model, clip, vae, prompt, strength, seed):
+        import nodes
+        missing = [n for n in ("Krea2EditModelPatch", "Krea2EditGroundedEncode") if n not in nodes.NODE_CLASS_MAPPINGS]
+        if missing:
+            raise RuntimeError("Face Detail needs the comfyui-krea2edit node pack.")
+        latent = nodes.VAEEncode().encode(vae=vae, pixels=large)[0]
+        source = nodes.VAEEncode().encode(vae=vae, pixels=face_ref[:1, :, :, :3])[0]
+        held = nodes.NODE_CLASS_MAPPINGS["Krea2EditModelPatch"]().patch(
+            model, source, ref_boost=2.5, vae=vae, source_image=face_ref, target_latent=latent)[0]
+        positive = nodes.NODE_CLASS_MAPPINGS["Krea2EditGroundedEncode"]().encode(
+            clip, prompt, image=face_ref, grounding_px=1024)[0]
+        negative = nodes.ConditioningZeroOut().zero_out(positive)[0]
+        steps = max(3, round(13 * strength))
+        drawn = nodes.common_ksampler(held, seed, steps, 1.0, "euler", "simple", positive, negative, latent,
+                                      denoise=strength)[0]
+        return nodes.VAEDecode().decode(vae=vae, samples=drawn)[0]
+
+    @staticmethod
+    def put_back(image, new, face, left, top, crop_w, crop_h):
+        import cv2
+        old = image[0, top:top + crop_h, left:left + crop_w, :3].cpu().numpy().astype(np.float32)
+        new = new[0, :, :, :3].float().cpu().numpy()
+        new = cv2.resize(new, (crop_w, crop_h), interpolation=cv2.INTER_AREA)
+        # A soft oval around the face, so there is no visible edge.
+        x, y, w, h = (float(v) for v in face[:4])
+        mask = np.zeros((crop_h, crop_w), np.float32)
+        cv2.ellipse(mask, (int(x + w / 2 - left), int(y + h * 0.48 - top)), (int(w * 0.68), int(h * 0.68)), 0, 0, 360, 1, -1)
+        mask = cv2.GaussianBlur(mask, (0, 0), max(1.0, w * 0.09))[..., None]
+        shift = ((old - new) * mask).sum((0, 1)) / mask.sum()  # keep the colour of the scene
+        out = image[:1, :, :, :3].clone()
+        mixed = old * (1 - mask) + np.clip(new + shift, 0, 1) * mask
+        out[0, top:top + crop_h, left:left + crop_w] = torch.from_numpy(mixed.astype(np.float32)).to(out)
+        return out
 
 
 # ---------- Save Dataset ----------
@@ -394,10 +549,33 @@ class SaveDataset(io.ComfyNode):
         return io.NodeOutput(ui=ui.SavedImages([result]))
 
 
+# ---------- "Run all shots" button (js/run_all.js) ----------
+
+WEB_DIRECTORY = "./js"
+
+
+def add_count_route():
+    """Tells the button how many shots the list has, or what is wrong with it."""
+    from aiohttp import web
+    from server import PromptServer
+
+    @PromptServer.instance.routes.post("/im-diff/count")
+    async def count(request):
+        data = await request.json()
+        try:
+            return web.json_response({"count": len(load_shots(data["shot_list"], data.get("my_shots") or ""))})
+        except (ValueError, OSError) as e:
+            return web.json_response({"error": str(e)})
+
+
 class ImDiffDataset(ComfyExtension):
     @override
+    async def on_load(self) -> None:
+        add_count_route()
+
+    @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [FaceCrop, DatasetShot, FaceMatch, PhotoFinish, SaveDataset]
+        return [FaceCrop, DatasetShot, FaceDetail, FaceMatch, PhotoFinish, SaveDataset]
 
 
 async def comfy_entrypoint() -> ImDiffDataset:
