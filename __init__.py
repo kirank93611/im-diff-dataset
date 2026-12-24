@@ -215,6 +215,143 @@ class DatasetShot(io.ComfyNode):
                              "beside (right of target)" if s["framing"] == "full" else "aligned (trained)")
 
 
+# ---------- Dataset Context: one wire for everything a shot needs ----------
+
+HER = ("the exact same woman from the reference photo, keeping her face, eye colour, hair colour "
+       "and skin tone exactly as in the photo")
+Context = io.Custom("IMDIFF_CONTEXT")
+
+
+class DatasetContext(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ImDiff_Context",
+            display_name="Dataset Context",
+            category="im-diff/dataset",
+            description="Packs the models, the reference photos and the character's details into one wire. "
+                        "Connect that wire to every shot.",
+            inputs=[
+                io.Model.Input("model", tooltip="After the last LoRA box."),
+                io.Clip.Input("clip"),
+                io.Vae.Input("vae"),
+                io.Image.Input("face_ref", tooltip="Head-and-shoulders reference. Used for close and waist-up shots."),
+                io.Image.Input("body_ref", optional=True,
+                               tooltip="Full-body reference. Used for full-body shots. Falls back to face_ref."),
+                io.Image.Input("score_ref", optional=True,
+                               tooltip="The face every result is scored against. Falls back to face_ref."),
+                io.String.Input("trigger", default="mychar",
+                                tooltip="The made-up word that will call this character in your LoRA."),
+                io.String.Input("character", multiline=True, default="",
+                                tooltip="Optional. Things about her that must never change, for example: "
+                                        "dark brown eyes, long wavy dark brown hair, light freckles."),
+                io.String.Input("folder", default="dataset", tooltip="Folder inside ComfyUI's output folder."),
+            ],
+            outputs=[Context.Output(display_name="context")],
+        )
+
+    @classmethod
+    def execute(cls, model, clip, vae, face_ref, trigger, character, folder,
+                body_ref=None, score_ref=None) -> io.NodeOutput:
+        return io.NodeOutput({
+            "model": model, "clip": clip, "vae": vae, "face_ref": face_ref,
+            "body_ref": face_ref if body_ref is None else body_ref,
+            "score_ref": face_ref if score_ref is None else score_ref,
+            "trigger": trigger.strip() or "mychar", "character": character.strip().rstrip("."),
+            "folder": folder.strip() or "dataset",
+        })
+
+
+class DatasetContextOut(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ImDiff_ContextOut",
+            display_name="Dataset Context Out",
+            category="im-diff/dataset",
+            description="Unpacks the context wire inside a shot.",
+            inputs=[Context.Input("context")],
+            outputs=[
+                io.Model.Output("model", display_name="model"),
+                io.Clip.Output("clip", display_name="clip"),
+                io.Vae.Output("vae", display_name="vae"),
+                io.Image.Output("face_ref", display_name="face_ref"),
+                io.Image.Output("body_ref", display_name="body_ref"),
+                io.Image.Output("score_ref", display_name="score_ref"),
+                io.String.Output("folder", display_name="folder"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, context) -> io.NodeOutput:
+        c = context
+        return io.NodeOutput(c["model"], c["clip"], c["vae"], c["face_ref"], c["body_ref"], c["score_ref"],
+                             c["folder"])
+
+
+class DatasetContextRefs(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ImDiff_ContextRefs",
+            display_name="Dataset Context: change references",
+            category="im-diff/dataset",
+            description="Passes the context on with different reference photos. Leave an input empty to keep "
+                        "the one that is already there.",
+            inputs=[
+                Context.Input("context"),
+                io.Image.Input("face_ref", optional=True, tooltip="New reference for close and waist-up shots."),
+                io.Image.Input("body_ref", optional=True, tooltip="New reference for full-body shots."),
+                io.Image.Input("score_ref", optional=True, tooltip="New face to score every result against."),
+            ],
+            outputs=[Context.Output(display_name="context")],
+        )
+
+    @classmethod
+    def execute(cls, context, face_ref=None, body_ref=None, score_ref=None) -> io.NodeOutput:
+        new = dict(context)
+        for key, value in (("face_ref", face_ref), ("body_ref", body_ref), ("score_ref", score_ref)):
+            if value is not None:
+                new[key] = value
+        return io.NodeOutput(new)
+
+
+class ShotPrompt(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ImDiff_ShotPrompt",
+            display_name="Shot Prompt",
+            category="im-diff/dataset",
+            description="Turns one shot description into the prompt, the training caption and the file name. "
+                        "Write {her} where the character goes.",
+            inputs=[
+                Context.Input("context"),
+                io.String.Input("shot", multiline=True, default="Eye-level close-up selfie of {her}.",
+                                tooltip="Describe the framing, her pose and expression, her clothes, the place, "
+                                        "the light and the kind of photo. {her} becomes the character."),
+                io.String.Input("name", default="01_close", tooltip="File name for this shot. The trigger word "
+                                                                    "is added in front."),
+            ],
+            outputs=[
+                io.String.Output("prompt", display_name="prompt"),
+                io.String.Output("caption", display_name="caption"),
+                io.String.Output("file_name", display_name="file_name"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, context, shot, name) -> io.NodeOutput:
+        shot = " ".join(shot.split())
+        if "{her}" not in shot:
+            shot = "Photo of {her}. " + shot
+        her = HER + (f", including her {context['character']}" if context["character"] else "")
+        trigger = context["trigger"]
+        # The caption names what changes. Her face and hair are left out, so the LoRA ties them to the trigger word.
+        return io.NodeOutput(shot.replace("{her}", her), shot.replace("{her}", f"{trigger}, a woman"),
+                             f"{safe_name(trigger, 'character')}_{safe_name(name, 'shot')}")
+
+
 # ---------- Face Match ----------
 
 FACE_DIR = os.path.join(folder_paths.models_dir, "face_match")
@@ -441,8 +578,7 @@ class FaceDetail(io.ComfyNode):
             return io.NodeOutput(image)
         area = image[:1, top:top + crop_h, left:left + crop_w, :3]
         large = comfy.utils.common_upscale(area.movedim(-1, 1), width, height, "lanczos", "disabled").movedim(1, -1)
-        for framing in ("full", "half"):
-            prompt = prompt.replace(FRAMING[framing][0], FRAMING["close"][0])
+        prompt = f"Close-up photo of {HER}. Natural skin texture."
         new = cls.redraw(large, face_ref, model, clip, vae, prompt, strength, seed)
         return io.NodeOutput(cls.put_back(image, new, face, left, top, crop_w, crop_h))
 
@@ -485,7 +621,7 @@ class FaceDetail(io.ComfyNode):
 # ---------- Save Dataset ----------
 
 # The face score means nothing when the face is turned away.
-TURNED_AWAY = re.compile(r"side view|side profile|from behind", re.IGNORECASE)
+TURNED_AWAY = re.compile(r"side view|side profile|profile view|from behind|back to the camera", re.IGNORECASE)
 
 
 class SaveDataset(io.ComfyNode):
@@ -575,7 +711,8 @@ class ImDiffDataset(ComfyExtension):
 
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [FaceCrop, DatasetShot, FaceDetail, FaceMatch, PhotoFinish, SaveDataset]
+        return [FaceCrop, DatasetShot, DatasetContext, DatasetContextRefs, DatasetContextOut, ShotPrompt,
+                FaceDetail, FaceMatch, PhotoFinish, SaveDataset]
 
 
 async def comfy_entrypoint() -> ImDiffDataset:
